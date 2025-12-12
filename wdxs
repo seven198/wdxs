@@ -1,0 +1,183 @@
+cat << 'EOF' > /root/install_wd.sh
+#!/bin/bash
+echo "==========================================="
+echo " WD 温度监控工具 — 自动清理 + 安装新版"
+echo "==========================================="
+
+# 需要清理的旧文件
+FILES=(
+    "/usr/local/bin/wd"
+    "/root/monitor_temp_color.sh"
+    "/root/install_monitor_color.sh"
+)
+
+echo "[1/3] 清理旧版本 wd 及相关文件..."
+
+for f in "${FILES[@]}"; do
+    if [ -f "$f" ]; then
+        rm -f "$f"
+        echo "已删除：$f"
+    else
+        echo "未找到：$f（跳过）"
+    fi
+done
+
+echo "[完成旧版清理]"
+echo
+
+
+echo "[2/3] 安装新版依赖（lm-sensors + bc）..."
+apt update -y
+apt install -y lm-sensors bc
+
+echo "[正在自动配置 sensors...]"
+yes | sensors-detect > /dev/null 2>&1 || true
+echo
+
+
+echo "[3/3] 创建新版 wd（所有硬件都有进度条）..."
+
+cat << 'EOT' > /usr/local/bin/wd
+#!/bin/bash
+
+BAR_LEN=30
+
+GREEN="\033[32m"
+YELLOW="\033[33m"
+RED="\033[31m"
+RESET="\033[0m"
+
+# 退出时恢复光标
+trap 'echo -e "\033[?25h"' EXIT
+# 隐藏光标
+echo -e "\033[?25l"
+
+load_color() {
+    local v=$1
+    if [ "$v" -gt 85 ] 2>/dev/null; then
+        echo -e "${RED}"
+    elif [ "$v" -ge 60 ] 2>/dev/null; then
+        echo -e "${YELLOW}"
+    else
+        echo -e "${GREEN}"
+    fi
+}
+
+draw_bar_line() {
+    # $1=percent(0-100), $2=value(展示数值), $3=单位, $4=行号, $5=标签
+    local P=$1 VAL=$2 UNIT=$3 ROW=$4 LABEL=$5
+
+    if [ -z "$VAL" ]; then
+        printf "\033[%d;1H%-12s N/A                 \033[K" "$ROW" "$LABEL"
+        return
+    fi
+
+    # 百分比裁剪到 0–100
+    if [ "$P" -lt 0 ] 2>/dev/null; then P=0; fi
+    if [ "$P" -gt 100 ] 2>/dev/null; then P=100; fi
+
+    local FILLED=$((P * BAR_LEN / 100))
+    local EMPTY=$((BAR_LEN - FILLED))
+
+    local COLOR
+    COLOR=$(load_color "$P")
+
+    printf "\033[%d;1H%-12s" "$ROW" "$LABEL"
+    printf "${COLOR}["
+    for ((i=0;i<FILLED;i++));  do printf "█"; done
+    for ((i=0;i<EMPTY;i++));   do printf " "; done
+    printf "] %3s%s${RESET}   \033[K" "$VAL" "$UNIT"
+}
+
+print_static() {
+    clear
+    echo "================ WD 温度监控 ================"
+    echo "CPU 负载："
+    echo "--------------------------------------------------------"
+    echo "时间："
+    echo
+    echo "[CPU 处理器温度]"
+    echo "CPU 封装温度："
+    echo "核心0 温度："
+    echo "核心1 温度："
+    echo "核心2 温度："
+    echo "核心3 温度："
+    echo
+    echo "[NVMe 固态硬盘温度]"
+    echo "整体温度："
+    echo "控制器温度："
+    echo
+    echo "[WiFi 无线网卡温度]"
+    echo "网卡温度："
+    echo
+    echo "--------------------------------------------------------"
+    echo "绿色=正常，黄色=中度负载/温度，红色=危险"
+    echo "按 Ctrl + C 停止监控"
+}
+
+print_static
+
+while true; do
+    # 先采样 CPU 负载（1 秒间隔）
+    CPU_IDLE1=$(awk '/^cpu / {print $5}' /proc/stat)
+    CPU_TOTAL1=$(awk '/^cpu / {for(i=2;i<=NF;i++) s+=$i; print s; s=0}' /proc/stat)
+    sleep 1
+    CPU_IDLE2=$(awk '/^cpu / {print $5}' /proc/stat)
+    CPU_TOTAL2=$(awk '/^cpu / {for(i=2;i<=NF;i++) s+=$i; print s; s=0}' /proc/stat)
+
+    DIFF_IDLE=$((CPU_IDLE2 - CPU_IDLE1))
+    DIFF_TOTAL=$((CPU_TOTAL2 - CPU_TOTAL1))
+    CPU_USAGE=$((100 * (DIFF_TOTAL - DIFF_IDLE) / DIFF_TOTAL))
+
+    OUTPUT=$(sensors)
+
+    # CPU 负载条（第2行）
+    draw_bar_line "$CPU_USAGE" "$CPU_USAGE" "%" 2 "CPU 负载："
+
+    # 时间（第4行）
+    printf "\033[4;5H%s   \033[K" "$(date '+%Y-%m-%d %H:%M:%S')"
+
+    # CPU 封装温度
+    PKG_RAW=$(echo "$OUTPUT" | awk '/Package id 0/ {gsub(/\+|°C/,"",$4); print $4; exit}')
+    PKG_INT=${PKG_RAW%%.*}
+    draw_bar_line "${PKG_INT:-0}" "$PKG_RAW" "°C" 7 "封装温度："
+
+    # 核心温度（最多显示 4 个）
+    mapfile -t CORE_LIST < <(echo "$OUTPUT" | awk '/^Core [0-9]+:/ {gsub(/\+|°C/,"",$3); print $3}')
+    for idx in 0 1 2 3; do
+        ROW=$((8 + idx))
+        CORE_RAW=${CORE_LIST[$idx]}
+        CORE_INT=${CORE_RAW%%.*}
+        draw_bar_line "${CORE_INT:-0}" "$CORE_RAW" "°C" "$ROW" "核心${idx}温度："
+    done
+
+    # NVMe Composite
+    NVME_MAIN_RAW=$(echo "$OUTPUT" | awk '/Composite:/ {gsub(/\+|°C/,"",$2); print $2; exit}')
+    NVME_MAIN_INT=${NVME_MAIN_RAW%%.*}
+    draw_bar_line "${NVME_MAIN_INT:-0}" "$NVME_MAIN_RAW" "°C" 13 "NVMe整温："
+
+    # NVMe Sensor 1（控制器）
+    NVME_CTRL_RAW=$(echo "$OUTPUT" | awk '/Sensor 1:/ {gsub(/\+|°C/,"",$3); print $3; exit}')
+    NVME_CTRL_INT=${NVME_CTRL_RAW%%.*}
+    draw_bar_line "${NVME_CTRL_INT:-0}" "$NVME_CTRL_RAW" "°C" 14 "控制器温："
+
+    # WiFi 温度（取 iwlwifi 区块里的 temp1）
+    WIFI_RAW=$(echo "$OUTPUT" | awk '/iwlwifi/ {flag=1} flag && /temp1:/ {gsub(/\+|°C/,"",$2); print $2; exit}')
+    WIFI_INT=${WIFI_RAW%%.*}
+    draw_bar_line "${WIFI_INT:-0}" "$WIFI_RAW" "°C" 18 "网卡温度："
+
+done
+EOT
+
+chmod +x /usr/local/bin/wd
+
+echo
+echo "================================================="
+echo " 安装完成！"
+echo " 现在你可以随时输入命令： wd"
+echo " 打开 CPU 负载 + 所有温度进度条监控界面"
+echo "================================================="
+EOF
+
+chmod +x /root/install_wd.sh
+bash /root/install_wd.sh
